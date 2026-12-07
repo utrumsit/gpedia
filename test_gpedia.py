@@ -222,10 +222,18 @@ class FormatTests(unittest.TestCase):
         self.assertNotIn("*bold*", rendered)
         self.assertNotIn("*italic*", rendered)
 
-    def test_original_deployment_is_rejected_without_network(self):
-        with self.assertRaises(gpedia.GpediaError) as caught:
-            gpedia.lookup("stoicism", api="original", show_refs=False, word_limit=None, char_limit=None)
-        self.assertIn("disabled", str(caught.exception).lower())
+    def test_help_has_no_api_flag(self):
+        import io
+        from contextlib import redirect_stdout
+
+        buffer = io.StringIO()
+        with redirect_stdout(buffer):
+            with self.assertRaises(SystemExit) as caught:
+                gpedia.main(["--help"])
+        self.assertEqual(caught.exception.code, 0)
+        help_text = buffer.getvalue()
+        self.assertNotIn("--api", help_text)
+        self.assertIn("--markdown", help_text)
 
 
 if __name__ == "__main__":

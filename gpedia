@@ -22,7 +22,6 @@ import urllib.request
 GROKIPEDIA_ORIGIN = "https://grokipedia.com"
 PAGE_ENDPOINT = GROKIPEDIA_ORIGIN + "/api/page-preview"
 SEARCH_ENDPOINT = GROKIPEDIA_ORIGIN + "/api/full-text-search"
-FORK_ENDPOINT = "https://grokipedia-api-gamma.vercel.app"
 USER_AGENT = "gpedia/1.1 (+https://github.com/utrumsit/gpedia)"
 PAGE_TIMEOUT = 45
 SEARCH_TIMEOUT = 20
@@ -516,115 +515,6 @@ def normalize_preview(page, word_limit=None, char_limit=None):
     }
 
 
-def apply_limits(page, word_limit=None, char_limit=None):
-    if not word_limit and not char_limit:
-        return page
-    updated = dict(page)
-    markdown = updated.get("content_markdown") or ""
-    text = updated.get("content_text") or ""
-    if word_limit:
-        markdown = truncate_to_words(markdown, word_limit)
-        text = truncate_to_words(text, word_limit)
-    if char_limit:
-        markdown = clip_chars(markdown, char_limit)
-        text = clip_chars(text, char_limit)
-    updated["content_markdown"] = markdown
-    updated["content_text"] = text
-    updated["char_count"] = len(markdown or text)
-    updated["word_count"] = count_words(text or markdown)
-    return updated
-
-
-def fetch_fork_page(slug, include_citations):
-    url = FORK_ENDPOINT + "/page/" + urllib.parse.quote(slug, safe="_")
-    url += "?extract_refs=true"
-    if include_citations:
-        url += "&citations=true"
-    data = fetch_json(url, PAGE_TIMEOUT)
-    if not isinstance(data, dict) or not data.get("title"):
-        return None
-    return data
-
-
-def resolve_fork(topic, include_citations):
-    seen = set()
-    for slug in slug_candidates(topic):
-        if slug in seen:
-            continue
-        seen.add(slug)
-        page = fetch_fork_page(slug, include_citations)
-        if page is not None:
-            return page
-    return None
-
-
-def clean_content(text, title):
-    """Plain-text cleanup for the fork API, which still splits inline terms."""
-    lines = text.split("\n")
-    start_idx = 0
-    for index, line in enumerate(lines):
-        if line.strip() == title:
-            start_idx = index + 1
-            break
-    lines = lines[start_idx:]
-
-    merged = []
-    index = 0
-    while index < len(lines):
-        line = lines[index].strip()
-        if not line:
-            merged.append("")
-            index += 1
-            continue
-
-        is_short = len(line) < 50 and len(line.split()) <= 4
-        prev_blank = index > 0 and not lines[index - 1].strip()
-        next_content_idx = index + 1
-        while next_content_idx < len(lines) and not lines[next_content_idx].strip():
-            next_content_idx += 1
-
-        if is_short and prev_blank and next_content_idx < len(lines):
-            next_line = lines[next_content_idx].strip()
-            starts_continuation = next_line and next_line[0] in "abcdefghijklmnopqrstuvwxyz—(-.,"
-            if starts_continuation and not line.endswith((".", "!", "?", ":")):
-                for back in range(len(merged) - 1, -1, -1):
-                    if merged[back]:
-                        if next_line and next_line[0] in ".,:;!?)":
-                            merged[back] = merged[back] + " {0}{1}{2}".format(ITALIC, line, RESET) + next_line
-                        else:
-                            merged[back] = merged[back] + " {0}{1}{2} ".format(ITALIC, line, RESET) + next_line
-                        break
-                index = next_content_idx + 1
-                continue
-
-        merged.append(line)
-        index += 1
-
-    result = []
-    for index, line in enumerate(merged):
-        if not line:
-            result.append("")
-            continue
-        if "\033[" in line:
-            result.append(line)
-            continue
-        prev_blank = index > 0 and not merged[index - 1]
-        words = line.split()
-        is_header = (
-            prev_blank
-            and len(line) < 70
-            and len(words) >= 2
-            and line[0].isupper()
-            and not line.endswith((".", ",", ";", ":"))
-            and sum(1 for word in words if word and word[0].isupper()) >= len(words) * 0.5
-        )
-        if is_header:
-            result.append("\n{0}{1}{2}{3}".format(BOLD, MAGENTA, line, RESET))
-        else:
-            result.append(line)
-    return "\n".join(result)
-
-
 def wrap_text(text, width=80):
     paragraphs = re.split(r"\n\s*\n", text)
     wrapped = []
@@ -711,10 +601,9 @@ def format_output(page, show_refs=False):
     ]
 
     if content_md:
-        formatted = format_markdown(content_md)
-        output.append(wrap_text(formatted, width=78))
-    else:
-        output.append(wrap_text(clean_content(content_text, title), width=78))
+        output.append(wrap_text(format_markdown(content_md), width=78))
+    elif content_text:
+        output.append(wrap_text(content_text, width=78))
 
     if show_refs and refs:
         output.append(format_references(refs))
@@ -740,18 +629,7 @@ def print_not_found(topic, suggestions):
         print("{0}Try a different spelling or topic{1}".format(DIM, RESET), file=sys.stderr)
 
 
-def lookup(topic, api, show_refs, word_limit, char_limit):
-    if api == "original":
-        raise GpediaError(
-            "The original API at https://grokipedia-api.vercel.app is disabled "
-            "(HTTP 402 DEPLOYMENT_DISABLED). Use the default source or --api fork."
-        )
-    if api == "fork":
-        page = resolve_fork(topic, show_refs)
-        if page is None:
-            return None, []
-        return apply_limits(page, word_limit=word_limit, char_limit=char_limit), []
-
+def lookup(topic, word_limit, char_limit):
     page, suggestions = resolve_grokipedia(topic)
     if page is None:
         return None, suggestions
@@ -778,12 +656,6 @@ Examples:
     parser.add_argument("--refs", action="store_true", help="Include references")
     parser.add_argument("--short", action="store_true", help="Truncate output (~500 words)")
     parser.add_argument("--truncate", type=int, metavar="N", help="Truncate to N characters")
-    parser.add_argument(
-        "--api",
-        choices=["grokipedia", "fork", "original"],
-        default="grokipedia",
-        help="Source: grokipedia (default), fork, or original (disabled)",
-    )
     args = parser.parse_args(argv)
 
     topic = " ".join(args.topic)
@@ -791,13 +663,7 @@ Examples:
     char_limit = args.truncate
 
     try:
-        page, suggestions = lookup(
-            topic,
-            api=args.api,
-            show_refs=args.refs,
-            word_limit=word_limit,
-            char_limit=char_limit,
-        )
+        page, suggestions = lookup(topic, word_limit=word_limit, char_limit=char_limit)
     except GpediaError as exc:
         print("{0}Error:{1} {2}".format(YELLOW, RESET, exc), file=sys.stderr)
         return 1

@@ -70,7 +70,8 @@ gpedia "world war 2" --truncate 5000
 | `--refs` | Include references in text, markdown, and glow output |
 | `--short` | Keep about the first 500 words |
 | `--truncate N` | Keep the first N characters. Overrides `--short` when both are set |
-| `--api` | `grokipedia` (default), `fork`, or `original` |
+
+There is no `--api` flag. gpedia only reads grokipedia.com.
 
 ## Output
 
@@ -83,16 +84,12 @@ A missing article exits 1 and, when search responds, lists similar titles on std
 
 ## API
 
-Default lookups call Grokipedia directly:
+gpedia calls Grokipedia directly. There is no alternate host and no `--api` switch.
 
 - `GET https://grokipedia.com/api/page-preview?slug=…` for the article (markdown, citations, stats)
 - `GET https://grokipedia.com/api/full-text-search?query=…` when the slug is not a straightforward capitalization or Roman-numeral variant (`catch 22` → `Catch-22`)
 
 Slugs are case-sensitive. `stoicism` is not a page; `Stoicism` is. When two casings both exist (`Quantum_mechanics` and `Quantum_Mechanics`), gpedia keeps the one with more views.
-
-`--api fork` calls the optional scraper at `https://grokipedia-api-gamma.vercel.app`, from [utrumsit/grokipedia-api](https://github.com/utrumsit/grokipedia-api) (a fork of [jasonniebauer/grokipedia-api](https://github.com/jasonniebauer/grokipedia-api)). That deployment is still up, but as of December 2026 it mixes page-layout notes into the article text and returns no references. Prefer the default.
-
-`--api original` is `https://grokipedia-api.vercel.app`, which currently answers `402 DEPLOYMENT_DISABLED`.
 
 ## Development
 
