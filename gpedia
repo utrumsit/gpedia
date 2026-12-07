@@ -1,14 +1,9 @@
 #!/usr/bin/env python3
 """
-gpedia - CLI for Grokipedia lookups
+gpedia — look up a Grokipedia article from the terminal.
 
-Usage:
-    gpedia <topic>              Look up a topic
-    gpedia <topic> --glow       Render markdown with glow pager
-    gpedia <topic> --markdown   Output raw markdown
-    gpedia <topic> --json       Output raw JSON
-    gpedia <topic> --refs       Include references
-    gpedia <topic> --short      Truncate to ~500 words
+Reads https://grokipedia.com/api/page-preview (public, unauthenticated).
+Python 3.8+ and the standard library only.
 """
 
 import argparse
@@ -19,351 +14,694 @@ import shutil
 import subprocess
 import sys
 import textwrap
-from urllib.parse import quote
-from urllib.request import urlopen, Request
-from urllib.error import HTTPError, URLError
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
 
-# API endpoints - can switch between original and fork
-API_ORIGINAL = "https://grokipedia-api.vercel.app"
-API_FORK = "https://grokipedia-api-gamma.vercel.app"  # Fork with markdown support
-API_BASE = API_FORK  # Default to fork (better output)
+GROKIPEDIA_ORIGIN = "https://grokipedia.com"
+PAGE_ENDPOINT = GROKIPEDIA_ORIGIN + "/api/page-preview"
+SEARCH_ENDPOINT = GROKIPEDIA_ORIGIN + "/api/full-text-search"
+USER_AGENT = "gpedia/1.1 (+https://github.com/utrumsit/gpedia)"
+PAGE_TIMEOUT = 45
+SEARCH_TIMEOUT = 20
+MAX_ATTEMPTS = 3
+SHORT_WORDS = 500
 
-# ANSI colors (disabled if not a tty or NO_COLOR set)
+# Whole-word numbers that Grokipedia usually spells as Roman numerals
+# ("World War 2" -> World_War_II). Years are four digits and are left alone.
+ROMAN = {
+    1: "I",
+    2: "II",
+    3: "III",
+    4: "IV",
+    5: "V",
+    6: "VI",
+    7: "VII",
+    8: "VIII",
+    9: "IX",
+    10: "X",
+    11: "XI",
+    12: "XII",
+    13: "XIII",
+    14: "XIV",
+    15: "XV",
+    16: "XVI",
+    17: "XVII",
+    18: "XVIII",
+    19: "XIX",
+    20: "XX",
+}
+ROMAN_TOKENS = set(ROMAN.values())
+
+RETRY_STATUSES = {429, 500, 502, 503, 504, 522}
+
+
+class GpediaError(Exception):
+    """A lookup failed in a way the user should see."""
+
+
 def supports_color():
-    import os
+    if sys.stdout is None or not hasattr(sys.stdout, "isatty"):
+        return False
     if os.environ.get("NO_COLOR"):
         return False
-    if not sys.stdout.isatty():
+    try:
+        return sys.stdout.isatty()
+    except Exception:
         return False
-    return True
+
 
 COLORS = supports_color()
-
 BOLD = "\033[1m" if COLORS else ""
 DIM = "\033[2m" if COLORS else ""
 ITALIC = "\033[3m" if COLORS else ""
 CYAN = "\033[36m" if COLORS else ""
 YELLOW = "\033[33m" if COLORS else ""
-GREEN = "\033[32m" if COLORS else ""
 MAGENTA = "\033[35m" if COLORS else ""
 RESET = "\033[0m" if COLORS else ""
 
 
-def slugify(topic: str) -> str:
-    """Convert topic to URL slug format."""
-    # Replace spaces with underscores, lowercase
-    slug = topic.strip().replace(" ", "_")
-    # URL encode for safety
-    return quote(slug, safe="_")
+def norm_key(value):
+    """Fold a title or slug so 'World_War_II' and 'world war ii' match."""
+    text = (value or "").replace("_", " ").casefold()
+    text = re.sub(r"[^0-9a-z&]+", " ", text)
+    return re.sub(r"\s+", " ", text).strip()
 
 
-def fetch_page(slug: str, refs: bool = False, truncate: int = None) -> dict:
-    """Fetch page from Grokipedia API."""
-    url = f"{API_BASE}/page/{slug}?extract_refs=true"
-    if refs:
-        url += "&citations=true"
-    if truncate:
-        url += f"&truncate={truncate}"
-
-    req = Request(url, headers={"User-Agent": "gpedia-cli/1.0"})
-
-    try:
-        with urlopen(req, timeout=30) as response:
-            return json.loads(response.read().decode("utf-8"))
-    except HTTPError as e:
-        if e.code == 404:
-            return None
-        raise
-    except URLError as e:
-        print(f"{YELLOW}Error:{RESET} Could not connect to API: {e.reason}", file=sys.stderr)
-        sys.exit(1)
-
-
-def clean_content(text: str, title: str) -> str:
-    """Clean up API content: remove metadata, fix orphaned terms, detect headers."""
-    lines = text.split("\n")
-
-    # First pass: remove metadata before title
-    start_idx = 0
-    for i, line in enumerate(lines):
-        if line.strip() == title:
-            start_idx = i + 1
-            break
-    lines = lines[start_idx:]
-
-    # Second pass: merge orphaned inline terms
-    # Pattern: "sentence ending with\n\norphan_term\n\n—continuation or (continuation"
-    merged = []
-    i = 0
-    while i < len(lines):
-        line = lines[i].strip()
-
-        # Skip blanks for now
-        if not line:
-            merged.append("")
-            i += 1
-            continue
-
-        # Check if this is an orphan: short, between blanks, followed by continuation
-        is_short = len(line) < 50 and len(line.split()) <= 4
-        prev_blank = i > 0 and not lines[i - 1].strip()
-
-        # Look ahead past blanks
-        next_content_idx = i + 1
-        while next_content_idx < len(lines) and not lines[next_content_idx].strip():
-            next_content_idx += 1
-
-        if is_short and prev_blank and next_content_idx < len(lines):
-            next_line = lines[next_content_idx].strip()
-            # Continuation: starts with lowercase, em-dash, paren, or period
-            starts_continuation = next_line and next_line[0] in 'abcdefghijklmnopqrstuvwxyz—(-.,'
-
-            if starts_continuation and not line.endswith(('.', '!', '?', ':')):
-                # Find last non-blank in merged and append orphan + continuation
-                for j in range(len(merged) - 1, -1, -1):
-                    if merged[j]:
-                        # Append the orphan term (italicized) and the continuation
-                        # If continuation is just punctuation, no space before it
-                        if next_line and next_line[0] in '.,:;!?)':
-                            merged[j] = merged[j] + f" {ITALIC}{line}{RESET}" + next_line
-                        else:
-                            merged[j] = merged[j] + f" {ITALIC}{line}{RESET} " + next_line
-                        break
-                # Skip past the orphan and the blanks and continuation we just merged
-                i = next_content_idx + 1
-                continue
-
-        merged.append(line)
-        i += 1
-
-    # Third pass: detect section headers
-    result = []
-    for i, line in enumerate(merged):
-        if not line:
-            result.append("")
-            continue
-
-        # Skip lines with ANSI codes (already formatted orphans)
-        if '\033[' in line:
-            result.append(line)
-            continue
-
-        prev_blank = i > 0 and not merged[i - 1]
-
-        # Section header: preceded by blank, Title Case, multiple words, no ending punct
-        words = line.split()
-        is_header = (
-            prev_blank and
-            len(line) < 70 and
-            len(words) >= 2 and
-            line[0].isupper() and
-            not line.endswith(('.', ',', ';', ':')) and
-            sum(1 for w in words if w and w[0].isupper()) >= len(words) * 0.5
-        )
-
-        if is_header:
-            result.append(f"\n{BOLD}{MAGENTA}{line}{RESET}")
+def romanize_numbers(text):
+    """Replace standalone small integers with Roman numerals."""
+    parts = []
+    for word in text.split(" "):
+        if re.fullmatch(r"\d{1,2}", word) and int(word) in ROMAN:
+            parts.append(ROMAN[int(word)])
         else:
-            result.append(line)
+            parts.append(word)
+    return " ".join(parts)
 
-    return "\n".join(result)
+
+def title_word(word):
+    """Capitalize a slug token without destroying AT&T, II, or inner caps."""
+    if re.fullmatch(r"[ivxlcdm]+", word, re.IGNORECASE) and word.upper() in ROMAN_TOKENS:
+        return word.upper()
+    if word.isupper():
+        return word
+    chars = list(word)
+    for index, char in enumerate(chars):
+        if char.isalpha():
+            chars[index] = char.upper()
+            break
+    return "".join(chars)
 
 
-def wrap_text(text: str, width: int = 80) -> str:
-    """Wrap text preserving paragraphs and formatting."""
-    # Split on double newlines (paragraphs) and formatted headers
-    paragraphs = re.split(r'\n\s*\n', text)
+def title_slug(text):
+    return "_".join(title_word(word) for word in text.split(" ") if word)
+
+
+def lower_tail_slug(text):
+    """First token capped, later tokens lower: 'Quantum Mechanics' -> Quantum_mechanics."""
+    words = [word for word in text.split(" ") if word]
+    if not words:
+        return ""
+    if words[0].isupper():
+        head = words[0]
+    else:
+        head = words[0][:1].upper() + words[0][1:]
+    tail = [word.lower() for word in words[1:]]
+    return "_".join([head] + tail)
+
+
+def slug_candidates(topic):
+    """
+    Case-sensitive slug guesses, most likely first.
+
+    Grokipedia does not lowercase slugs: "stoicism" misses and "Stoicism"
+    hits. "quantum mechanics" is Quantum_mechanics (the read article) and
+    also Quantum_Mechanics (a separate stub). "world war 2" is World_War_II.
+    """
+    text = re.sub(r"\s+", " ", (topic or "").strip())
+    if not text:
+        return []
+
+    raw = text.replace(" ", "_")
+    first = (text[:1].upper() + text[1:]).replace(" ", "_")
+    titled = title_slug(text)
+    lower_tail = lower_tail_slug(text)
+    roman_titled = title_slug(romanize_numbers(text))
+
+    ordered = [raw, first, lower_tail, titled, roman_titled]
+    if " " not in text and ("&" in text or (text.isalpha() and text.islower() and len(text) <= 5)):
+        ordered.append(text.upper())
+
+    seen = set()
+    unique = []
+    for candidate in ordered:
+        if candidate and candidate not in seen:
+            seen.add(candidate)
+            unique.append(candidate)
+    return unique
+
+
+def query_keys(topic):
+    keys = {norm_key(topic), norm_key(romanize_numbers(topic))}
+    return {key for key in keys if key}
+
+
+def view_count(obj):
+    if not isinstance(obj, dict):
+        return 0
+    stats = obj.get("stats") if isinstance(obj.get("stats"), dict) else {}
+    raw = obj.get("viewCount", stats.get("totalViews", 0))
+    try:
+        return int(float(raw))
+    except (TypeError, ValueError):
+        return 0
+
+
+def pick_exact_hit(hits, topic):
+    """Choose a search hit whose title or slug is the query, preferring views."""
+    keys = query_keys(topic)
+    exact = []
+    for hit in hits or []:
+        if not isinstance(hit, dict):
+            continue
+        if norm_key(hit.get("title") or "") in keys or norm_key(hit.get("slug") or "") in keys:
+            exact.append(hit)
+    if not exact:
+        return None
+    return max(exact, key=lambda hit: (view_count(hit), int(hit.get("relevanceScore") or 0)))
+
+
+def _looks_transient(status, body):
+    if status in RETRY_STATUSES:
+        return True
+    sample = (body or "")[:400].lower()
+    if "<html" in sample and ("nginx" in sample or "404 not found" in sample or "bad gateway" in sample):
+        return True
+    if "error code:" in sample and any(code in sample for code in ("522", "520", "524", "503")):
+        return True
+    return False
+
+
+def fetch_json(url, timeout):
+    """GET JSON, retrying timeouts and origin errors. 404-like HTML is retried once."""
+    last_error = "request failed"
+    for attempt in range(MAX_ATTEMPTS):
+        status = None
+        body = ""
+        try:
+            request = urllib.request.Request(
+                url,
+                headers={
+                    "User-Agent": USER_AGENT,
+                    "Accept": "application/json",
+                },
+            )
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                status = response.status
+                body = response.read().decode("utf-8", "replace")
+        except urllib.error.HTTPError as exc:
+            status = exc.code
+            try:
+                body = exc.read().decode("utf-8", "replace")
+            except Exception:
+                body = ""
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            reason = getattr(exc, "reason", exc)
+            last_error = "could not connect: {0}".format(reason)
+            if attempt + 1 < MAX_ATTEMPTS:
+                time.sleep(0.4 * (attempt + 1))
+                continue
+            raise GpediaError(last_error)
+
+        if status == 200:
+            try:
+                return json.loads(body)
+            except json.JSONDecodeError:
+                last_error = "Grokipedia returned a non-JSON response"
+                if attempt + 1 < MAX_ATTEMPTS and _looks_transient(status, body):
+                    time.sleep(0.4 * (attempt + 1))
+                    continue
+                raise GpediaError(last_error)
+
+        last_error = "HTTP {0}".format(status)
+        if _looks_transient(status, body):
+            if attempt + 1 < MAX_ATTEMPTS:
+                time.sleep(0.4 * (attempt + 1))
+                continue
+            raise GpediaError("Grokipedia request failed ({0})".format(last_error))
+        if status == 404:
+            return None
+        raise GpediaError("Grokipedia request failed ({0})".format(last_error))
+
+    raise GpediaError("Grokipedia request failed ({0})".format(last_error))
+
+
+def page_request_url(slug):
+    return PAGE_ENDPOINT + "?" + urllib.parse.urlencode({"slug": slug})
+
+
+def fetch_preview(slug):
+    """Return the raw page object, or None when this slug is not an article."""
+    data = fetch_json(page_request_url(slug), PAGE_TIMEOUT)
+    if not isinstance(data, dict) or not data.get("found") or not isinstance(data.get("page"), dict):
+        return None
+    return data["page"]
+
+
+def redirect_slug(page):
+    metadata = page.get("metadata") if isinstance(page.get("metadata"), dict) else {}
+    if not metadata.get("isRedirect"):
+        return ""
+    target = (metadata.get("redirectTarget") or "").strip()
+    if not target:
+        return ""
+    if "://" in target:
+        target = urllib.parse.urlparse(target).path
+    target = target.strip("/").split("/")[-1]
+    return urllib.parse.unquote(target)
+
+
+def follow_redirect(page, seen):
+    target = redirect_slug(page)
+    if not target or target in seen:
+        return page
+    seen.add(target)
+    nxt = fetch_preview(target)
+    return nxt or page
+
+
+def search_pages(query, limit=8):
+    url = SEARCH_ENDPOINT + "?" + urllib.parse.urlencode({"query": query, "limit": str(limit)})
+    try:
+        data = fetch_json(url, SEARCH_TIMEOUT)
+    except GpediaError:
+        return []
+    if not isinstance(data, dict):
+        return []
+    results = data.get("results") or []
+    return [hit for hit in results if isinstance(hit, dict)]
+
+
+def resolve_grokipedia(topic):
+    """
+    Find the article for a human query.
+
+    Tries slug spellings directly, and keeps the highest-view page when two
+    casings both exist. Search is only the fallback (hyphens, odd titles).
+    Returns (page_or_None, suggestions).
+    """
+    best = None
+    best_views = -1
+    seen = set()
+    for slug in slug_candidates(topic):
+        if slug in seen:
+            continue
+        seen.add(slug)
+        page = fetch_preview(slug)
+        if page is None:
+            continue
+        page = follow_redirect(page, seen)
+        views = view_count(page)
+        if best is None or views > best_views:
+            best = page
+            best_views = views
+        if views > 0:
+            return best, []
+
+    if best is not None:
+        return best, []
+
+    hits = search_pages(topic)
+    chosen = pick_exact_hit(hits, topic)
+    if chosen and chosen.get("slug"):
+        slug = chosen["slug"]
+        if slug not in seen:
+            page = fetch_preview(slug)
+            if page is not None:
+                return follow_redirect(page, seen), []
+    return None, hits[:5]
+
+
+def is_private_asset(url):
+    cleaned = (url or "").strip()
+    if cleaned.startswith(("http://", "https://")):
+        return False
+    return "_assets_" in cleaned or cleaned.startswith(("./", "/"))
+
+
+def strip_private_images(markdown):
+    """Relative _assets_ images are not served. Keep the caption as its own paragraph."""
+
+    def replace(match):
+        alt = match.group(1).strip()
+        url = match.group(2).strip()
+        if is_private_asset(url):
+            return "\n\n{0}\n\n".format(alt) if alt else ""
+        return match.group(0)
+
+    return re.sub(r"!\[([^\]]*)\]\(([^)]+)\)", replace, markdown)
+
+
+def strip_infoboxes(markdown):
+    """Drop <!--Infobox Start--> tables and any other HTML comments."""
+    markdown = re.sub(
+        r"<!--\s*Infobox Start\b.*?<!--\s*Infobox End\s*-->",
+        "",
+        markdown,
+        flags=re.DOTALL | re.IGNORECASE,
+    )
+    markdown = re.sub(r"<!--.*?-->", "", markdown, flags=re.DOTALL)
+    return markdown
+
+
+def _citation_title(title, url):
+    cleaned = (title or "").strip()
+    if not cleaned or cleaned.rstrip("/") == (url or "").strip().rstrip("/"):
+        return ""
+    return cleaned
+
+
+def apply_citations(markdown, citations):
+    """Turn empty [](url) markers into [n] in reading order.
+
+    Grokipedia's citation ``id`` is not a footnote number (a World War II
+    lead can cite id 654). Number sources by first appearance instead.
+    Links with visible text, including other Grokipedia articles, stay links.
+    """
+    titles = {}
+    for citation in citations or []:
+        if not isinstance(citation, dict):
+            continue
+        url = (citation.get("url") or "").strip()
+        key = url.rstrip("/")
+        if key and key not in titles:
+            titles[key] = _citation_title(citation.get("title"), url)
+
+    references = []
+    by_url = {}
+
+    def replace(match):
+        text = match.group(1)
+        url = match.group(2).strip()
+        if text:
+            return match.group(0)
+        key = url.rstrip("/")
+        if "grokipedia.com/page/" in key:
+            return ""
+        if key not in by_url:
+            number = len(references) + 1
+            by_url[key] = number
+            references.append({"number": number, "url": url, "title": titles.get(key, "")})
+        marker = "[{0}]".format(by_url[key])
+        if match.start() > 0 and markdown[match.start() - 1] not in " \t\n[":
+            marker = " " + marker
+        return marker
+
+    rewritten = re.sub(r"(?<!!)\[([^\]]*)\]\(([^)\s]+)\)", replace, markdown)
+    return rewritten, references
+
+
+def strip_matching_h1(markdown, title):
+    lines = markdown.split("\n")
+    index = 0
+    while index < len(lines) and not lines[index].strip():
+        index += 1
+    if index >= len(lines) or not lines[index].startswith("# "):
+        return markdown.strip()
+    heading = lines[index][2:].strip()
+    if norm_key(heading) != norm_key(title):
+        return markdown.strip()
+    index += 1
+    while index < len(lines) and not lines[index].strip():
+        index += 1
+    return "\n".join(lines[index:]).strip()
+
+
+def markdown_to_text(markdown):
+    text = re.sub(r"!\[[^\]]*\]\([^)]+\)", "", markdown)
+    text = re.sub(r"\[([^\]]*)\]\([^)]+\)", r"\1", text)
+    text = re.sub(r"^#+\s*", "", text, flags=re.MULTILINE)
+    text = re.sub(r"\*\*([^*]+)\*\*", r"\1", text)
+    text = re.sub(r"\*([^*]+)\*", r"\1", text)
+    text = re.sub(r"`([^`]+)`", r"\1", text)
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    return text.strip()
+
+
+def truncate_to_words(text, limit):
+    if limit is None or limit < 0:
+        return text
+    count = 0
+    pieces = []
+    for match in re.finditer(r"\S+|\s+", text):
+        token = match.group()
+        if token.strip():
+            if count >= limit:
+                break
+            count += 1
+        pieces.append(token)
+    result = "".join(pieces).rstrip()
+    if count >= limit and len(re.findall(r"\S+", text)) > limit:
+        result += "\n\n..."
+    return result
+
+
+def article_url(slug):
+    return GROKIPEDIA_ORIGIN + "/page/" + urllib.parse.quote(slug, safe="_")
+
+
+def clip_chars(text, limit):
+    """Cut to N characters without leaving a half-written markdown link."""
+    if limit is None or limit < 0 or text is None or len(text) <= limit:
+        return text
+    clipped = text[:limit]
+    clipped = re.sub(r"!\[[^\]]*$", "", clipped)
+    clipped = re.sub(r"\[[^\]]*\]\([^)]*$", "", clipped)
+    clipped = re.sub(r"\[[^\]]*$", "", clipped)
+    return clipped.rstrip()
+
+
+def count_words(text):
+    body = re.sub(r"\n\n\.\.\.\s*$", "", text or "")
+    return len(re.findall(r"\S+", body))
+
+
+def normalize_preview(page, word_limit=None, char_limit=None):
+    title = page.get("title") or page.get("slug") or "Unknown"
+    slug = page.get("slug") or ""
+    markdown, references = apply_citations(strip_infoboxes(page.get("content") or ""), page.get("citations") or [])
+    markdown = strip_private_images(markdown)
+    markdown = strip_matching_h1(markdown, title)
+    markdown = "\n".join(line.rstrip() for line in markdown.split("\n"))
+    markdown = re.sub(r"\n{3,}", "\n\n", markdown).strip()
+    text = markdown_to_text(markdown)
+    if word_limit:
+        markdown = truncate_to_words(markdown, word_limit)
+        text = truncate_to_words(text, word_limit)
+    if char_limit:
+        markdown = clip_chars(markdown, char_limit)
+        text = clip_chars(text, char_limit)
+    return {
+        "title": title,
+        "slug": slug,
+        "url": article_url(slug),
+        "content_text": text,
+        "content_markdown": markdown,
+        "char_count": len(markdown),
+        "word_count": count_words(text),
+        "references_count": len(references),
+        "references": references,
+    }
+
+
+def wrap_text(text, width=80):
+    paragraphs = re.split(r"\n\s*\n", text)
     wrapped = []
-
     for para in paragraphs:
         para = para.strip()
         if not para:
             continue
-
-        # Check if it's a header (contains MAGENTA color code)
-        if '\033[35m' in para or (MAGENTA and MAGENTA in para):
+        if "\033[35m" in para or (MAGENTA and MAGENTA in para):
             wrapped.append(para)
             continue
-
-        # Join lines within paragraph, preserving inline formatting
         lines = para.split("\n")
         joined = " ".join(line.strip() for line in lines if line.strip())
-
         if joined:
-            # Wrap but be careful with ANSI codes
-            # Simple approach: wrap the text, codes will flow with their words
             wrapped.append(textwrap.fill(joined, width=width))
-
     return "\n\n".join(wrapped)
 
 
-def format_references(refs: list) -> str:
-    """Format references section."""
+def format_references(refs):
     if not refs:
         return ""
-
-    lines = [f"\n{BOLD}References{RESET}", "─" * 40]
+    lines = ["\n{0}References{1}".format(BOLD, RESET), "─" * 40]
     for ref in refs:
-        num = ref.get("number", "?")
-        url = ref.get("url", "")
-        if url:
-            lines.append(f"{DIM}[{num}]{RESET} {url}")
+        number = ref.get("number", "?")
+        url = ref.get("url") or ""
+        title = ref.get("title") or ""
+        if title and url:
+            lines.append("{0}[{1}]{2} {3}".format(DIM, number, RESET, title))
+            lines.append("    {0}".format(url))
+        elif url:
+            lines.append("{0}[{1}]{2} {3}".format(DIM, number, RESET, url))
         else:
-            lines.append(f"{DIM}[{num}]{RESET} (no URL)")
+            lines.append("{0}[{1}]{2} (no URL)".format(DIM, number, RESET))
     return "\n".join(lines)
 
 
-def format_markdown(md: str) -> str:
-    """Convert markdown to terminal-formatted text with ANSI codes."""
-    lines = []
-    for line in md.split('\n'):
-        # Headers
-        if line.startswith('### '):
-            lines.append(f"\n{BOLD}{MAGENTA}{line[4:]}{RESET}")
-        elif line.startswith('## '):
-            lines.append(f"\n{BOLD}{CYAN}{line[3:]}{RESET}")
-        elif line.startswith('# '):
-            lines.append(f"\n{BOLD}{line[2:]}{RESET}")
+def references_markdown(refs):
+    if not refs:
+        return ""
+    lines = ["## References", ""]
+    for ref in refs:
+        number = ref.get("number", "?")
+        url = ref.get("url") or ""
+        title = ref.get("title") or url or "Source"
+        if url:
+            lines.append("{0}. [{1}]({2})".format(number, title, url))
         else:
-            # Convert *italic* to ANSI italic
-            line = re.sub(r'\*([^*]+)\*', f'{ITALIC}\\1{RESET}', line)
-            # Convert **bold** to ANSI bold
-            line = re.sub(r'\*\*([^*]+)\*\*', f'{BOLD}\\1{RESET}', line)
+            lines.append("{0}. {1}".format(number, title))
+    return "\n".join(lines)
+
+
+def format_markdown(markdown):
+    """Convert markdown to ANSI text. Bold is replaced before italic."""
+    lines = []
+    for line in markdown.split("\n"):
+        # Terminal text keeps the link label; markdown output keeps the URL.
+        line = re.sub(r"(?<!!)\[([^\]]+)\]\([^)]+\)", r"\1", line)
+        if line.startswith("### "):
+            lines.append("\n{0}{1}{2}{3}".format(BOLD, MAGENTA, line[4:], RESET))
+        elif line.startswith("## "):
+            lines.append("\n{0}{1}{2}{3}".format(BOLD, CYAN, line[3:], RESET))
+        elif line.startswith("# "):
+            lines.append("\n{0}{1}{2}".format(BOLD, line[2:], RESET))
+        else:
+            line = re.sub(r"\*\*([^*]+)\*\*", "{0}\\1{1}".format(BOLD, RESET), line)
+            line = re.sub(r"\*([^*]+)\*", "{0}\\1{1}".format(ITALIC, RESET), line)
             lines.append(line)
-    return '\n'.join(lines)
+    return "\n".join(lines)
 
 
-def format_output(page: dict, show_refs: bool = False, use_markdown: bool = True) -> str:
-    """Format page for terminal display."""
+def format_output(page, show_refs=False):
     title = page.get("title", "Unknown")
     url = page.get("url", "")
     word_count = page.get("word_count", 0)
     refs = page.get("references", [])
-
-    # Prefer markdown if available (from fork API)
     content_md = page.get("content_markdown")
     content_text = page.get("content_text", "")
 
-    # Header
-    output = []
-    output.append(f"{BOLD}{CYAN}{title}{RESET}")
-    output.append(f"{DIM}{url}{RESET}")
-    output.append(f"{DIM}{word_count} words{RESET}")
-    output.append("═" * min(len(title) + 4, 80))
-    output.append("")
+    output = [
+        "{0}{1}{2}{3}".format(BOLD, CYAN, title, RESET),
+        "{0}{1}{2}".format(DIM, url, RESET),
+        "{0}{1} words{2}".format(DIM, word_count, RESET),
+        "═" * min(len(title) + 4, 80),
+        "",
+    ]
 
-    if use_markdown and content_md:
-        # Use pre-formatted markdown from API
-        formatted = format_markdown(content_md)
-        wrapped = wrap_text(formatted, width=78)
-    else:
-        # Fallback: clean up plain text (for original API)
-        cleaned = clean_content(content_text, title)
-        wrapped = wrap_text(cleaned, width=78)
+    if content_md:
+        output.append(wrap_text(format_markdown(content_md), width=78))
+    elif content_text:
+        output.append(wrap_text(content_text, width=78))
 
-    output.append(wrapped)
-
-    # References
     if show_refs and refs:
         output.append(format_references(refs))
-
     return "\n".join(output)
 
 
-def main():
+def markdown_document(page, show_refs):
+    content = page.get("content_markdown") or page.get("content_text") or ""
+    if show_refs and page.get("references"):
+        content = content.rstrip() + "\n\n" + references_markdown(page["references"])
+    return content
+
+
+def print_not_found(topic, suggestions):
+    print("{0}Not found:{1} No page for '{2}'".format(YELLOW, RESET, topic), file=sys.stderr)
+    if suggestions:
+        print("{0}Similar pages:{1}".format(DIM, RESET), file=sys.stderr)
+        for hit in suggestions:
+            title = hit.get("title") or hit.get("slug")
+            slug = hit.get("slug") or ""
+            print("  {0}  ({1})".format(title, slug), file=sys.stderr)
+    else:
+        print("{0}Try a different spelling or topic{1}".format(DIM, RESET), file=sys.stderr)
+
+
+def lookup(topic, word_limit, char_limit):
+    page, suggestions = resolve_grokipedia(topic)
+    if page is None:
+        return None, suggestions
+    return normalize_preview(page, word_limit=word_limit, char_limit=char_limit), []
+
+
+def main(argv=None):
     parser = argparse.ArgumentParser(
         description="Look up topics on Grokipedia",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 Examples:
-  gpedia "Albert Einstein"
-  gpedia stoicism --refs
+  gpedia stoicism
+  gpedia "marcus aurelius" --refs
   gpedia "quantum mechanics" --short
-  gpedia philosophy | less
-  gpedia "roman empire" --json | jq .word_count
-        """
+  gpedia "world war 2" --truncate 5000
+  gpedia philosophy --json | jq .word_count
+        """,
     )
     parser.add_argument("topic", nargs="+", help="Topic to look up")
     parser.add_argument("--json", action="store_true", help="Output raw JSON")
     parser.add_argument("--markdown", "-m", action="store_true", help="Output raw markdown")
-    parser.add_argument("--glow", "-g", action="store_true", help="Render with glow (requires: brew install glow)")
+    parser.add_argument("--glow", "-g", action="store_true", help="Render with glow (requires glow)")
     parser.add_argument("--refs", action="store_true", help="Include references")
     parser.add_argument("--short", action="store_true", help="Truncate output (~500 words)")
     parser.add_argument("--truncate", type=int, metavar="N", help="Truncate to N characters")
-    parser.add_argument("--api", choices=["original", "fork"], default="fork",
-                       help="API to use: 'original' or 'fork' (default: fork, with markdown)")
+    args = parser.parse_args(argv)
 
-    args = parser.parse_args()
-
-    # Set API base URL
-    global API_BASE
-    if args.api == "fork":
-        if not API_FORK:
-            print(f"{YELLOW}Error:{RESET} Fork API not configured.", file=sys.stderr)
-            print(f"{DIM}Deploy utrumsit/grokipedia-api to Vercel, then update API_FORK in gpedia{RESET}", file=sys.stderr)
-            sys.exit(1)
-        API_BASE = API_FORK
-
-    # Join topic words
     topic = " ".join(args.topic)
-    slug = slugify(topic)
+    word_limit = SHORT_WORDS if args.short and not args.truncate else None
+    char_limit = args.truncate
 
-    # Determine truncation
-    truncate = None
-    if args.short:
-        truncate = 3000  # ~500 words
-    elif args.truncate:
-        truncate = args.truncate
-
-    # Fetch
-    page = fetch_page(slug, refs=args.refs, truncate=truncate)
+    try:
+        page, suggestions = lookup(topic, word_limit=word_limit, char_limit=char_limit)
+    except GpediaError as exc:
+        print("{0}Error:{1} {2}".format(YELLOW, RESET, exc), file=sys.stderr)
+        return 1
 
     if page is None:
-        print(f"{YELLOW}Not found:{RESET} No page for '{topic}'", file=sys.stderr)
-        print(f"{DIM}Try a different spelling or topic{RESET}", file=sys.stderr)
-        sys.exit(1)
+        print_not_found(topic, suggestions)
+        return 1
 
-    # Get markdown content
-    content_md = page.get("content_markdown", "")
+    content_md = markdown_document(page, show_refs=args.refs)
 
-    # Output
     if args.json:
         print(json.dumps(page, indent=2))
     elif args.markdown:
-        # Raw markdown output
         if content_md:
             print(content_md)
         else:
-            print(f"{YELLOW}Warning:{RESET} No markdown available. Use --api fork or try --json.", file=sys.stderr)
+            print("{0}Warning:{1} No markdown available.".format(YELLOW, RESET), file=sys.stderr)
             print(page.get("content_text", ""))
     elif args.glow:
-        # Pipe through glow
         if not shutil.which("glow"):
-            print(f"{YELLOW}Error:{RESET} glow not found. Install with: brew install glow", file=sys.stderr)
-            sys.exit(1)
+            print("{0}Error:{1} glow not found. Install with: brew install glow".format(YELLOW, RESET), file=sys.stderr)
+            return 1
         if not content_md:
-            print(f"{YELLOW}Warning:{RESET} No markdown available. Using plain text.", file=sys.stderr)
+            print("{0}Warning:{1} No markdown available. Using plain text.".format(YELLOW, RESET), file=sys.stderr)
             content_md = page.get("content_text", "")
-
-        # Add title header for glow
         title = page.get("title", "Unknown")
         url = page.get("url", "")
         word_count = page.get("word_count", 0)
-        full_md = f"# {title}\n\n*{url}* | {word_count} words\n\n---\n\n{content_md}"
-
-        # Pipe to glow with pager
+        full_md = "# {0}\n\n*{1}* | {2} words\n\n---\n\n{3}".format(title, url, word_count, content_md)
         try:
-            proc = subprocess.Popen(
-                ["glow", "-p"],
-                stdin=subprocess.PIPE,
-                text=True
-            )
+            proc = subprocess.Popen(["glow", "-p"], stdin=subprocess.PIPE, text=True)
             proc.communicate(input=full_md)
         except KeyboardInterrupt:
             pass
     else:
         print(format_output(page, show_refs=args.refs))
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
