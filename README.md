@@ -1,28 +1,32 @@
-# gpedia
+# gpedia — look up Grokipedia articles from the terminal
 
-CLI for looking up topics on [Grokipedia](https://grokipedia.com) (xAI's AI-generated encyclopedia).
+Ask for a topic and gpedia prints the [Grokipedia](https://grokipedia.com) article as terminal text, markdown, or JSON. It calls Grokipedia's public page API. No account and no extra Python packages.
+
+gpedia is not affiliated with xAI or Grokipedia. Those endpoints are public and undocumented, and they can change.
 
 ## Installation
 
+Requires Python 3.8 or newer. Uses only the standard library.
+
 ```bash
-# Clone and link
 git clone https://github.com/utrumsit/gpedia.git
 cd gpedia
-ln -s $(pwd)/gpedia ~/.local/bin/gpedia
+ln -s "$(pwd)/gpedia" ~/.local/bin/gpedia
+```
 
-# Or just copy it
+Or copy the script onto your `PATH`:
+
+```bash
 cp gpedia /usr/local/bin/
 ```
 
-No dependencies beyond Python 3.6+.
+### Optional: glow
 
-### Optional: Install glow for beautiful markdown rendering
+[glow](https://github.com/charmbracelet/glow) renders markdown in the terminal and pages it.
 
 ```bash
 brew install glow
 ```
-
-[glow](https://github.com/charmbracelet/glow) renders markdown beautifully in the terminal with proper formatting, italics, headers, and a built-in pager.
 
 ## Usage
 
@@ -30,29 +34,29 @@ brew install glow
 # Basic lookup
 gpedia stoicism
 
-# Beautiful markdown rendering with glow (recommended)
+# Lowercase and multi-word titles are resolved to Grokipedia's slug
+gpedia "marcus aurelius"
+gpedia "quantum mechanics"
+
+# Render with glow
 gpedia stoicism --glow
 gpedia "Marcus Aurelius" --glow
 
-# Raw markdown output (pipe to any markdown renderer)
+# Raw markdown (pipe to any renderer)
 gpedia stoicism --markdown
 gpedia stoicism -m | glow -p
 
-# Multi-word topics
-gpedia "Albert Einstein"
-gpedia quantum mechanics
-
-# Short output (~500 words)
+# About 500 words
 gpedia philosophy --short
 
-# Include references
+# Include the reference list
 gpedia "Marcus Aurelius" --refs
 
-# Raw JSON output (for scripting)
+# JSON for scripts
 gpedia stoicism --json
 gpedia "ancient rome" --json | jq .word_count
 
-# Truncate to specific character count
+# First N characters of the article
 gpedia "world war 2" --truncate 5000
 ```
 
@@ -60,27 +64,44 @@ gpedia "world war 2" --truncate 5000
 
 | Flag | Description |
 |------|-------------|
-| `--glow`, `-g` | Render with glow pager (requires `brew install glow`) |
-| `--markdown`, `-m` | Output raw markdown |
-| `--json` | Output raw JSON |
-| `--refs` | Include references section |
-| `--short` | Truncate to ~500 words |
-| `--truncate N` | Truncate to N characters |
-| `--api` | API to use: `original` or `fork` (default: fork) |
+| `--glow`, `-g` | Render with the glow pager (`glow` must be on `PATH`) |
+| `--markdown`, `-m` | Output markdown. With `--refs`, append a reference list |
+| `--json` | Output JSON (`title`, `content_markdown`, `word_count`, `references`, …) |
+| `--refs` | Include references in text, markdown, and glow output |
+| `--short` | Keep about the first 500 words |
+| `--truncate N` | Keep the first N characters. Overrides `--short` when both are set |
+| `--api` | `grokipedia` (default), `fork`, or `original` |
 
-## Output Modes
+## Output
 
-- **Default**: Formatted terminal output with ANSI colors
-- **`--glow`**: Beautiful markdown rendering with built-in pager (page up/down, q to quit)
-- **`--markdown`**: Raw markdown for piping to other tools
-- **`--json`**: Full API response for scripting
+- **Default**: Title, URL, word count, and the article with ANSI headings and italics.
+- **`--glow`**: The same article in a glow pager (`q` quits).
+- **`--markdown`**: Markdown. Inline citations are numbered in the order they appear. Relative image files (they are not publicly served) become captions. Infobox markup is omitted.
+- **`--json`**: The article fields above. `word_count` and `content_*` reflect `--short` or `--truncate`.
+
+A missing article exits 1 and, when search responds, lists similar titles on stderr.
 
 ## API
 
-Uses a [fork of the Grokipedia API](https://github.com/utrumsit/grokipedia-api) with markdown support. The fork adds proper inline formatting (*italics* for terms like *eudaimonia*) and markdown headers.
+Default lookups call Grokipedia directly:
 
-Original API by [jasonniebauer](https://github.com/jasonniebauer/grokipedia-api).
+- `GET https://grokipedia.com/api/page-preview?slug=…` for the article (markdown, citations, stats)
+- `GET https://grokipedia.com/api/full-text-search?query=…` when the slug is not a straightforward capitalization or Roman-numeral variant (`catch 22` → `Catch-22`)
+
+Slugs are case-sensitive. `stoicism` is not a page; `Stoicism` is. When two casings both exist (`Quantum_mechanics` and `Quantum_Mechanics`), gpedia keeps the one with more views.
+
+`--api fork` calls the optional scraper at `https://grokipedia-api-gamma.vercel.app`, from [utrumsit/grokipedia-api](https://github.com/utrumsit/grokipedia-api) (a fork of [jasonniebauer/grokipedia-api](https://github.com/jasonniebauer/grokipedia-api)). That deployment is still up, but as of December 2026 it mixes page-layout notes into the article text and returns no references. Prefer the default.
+
+`--api original` is `https://grokipedia-api.vercel.app`, which currently answers `402 DEPLOYMENT_DISABLED`.
+
+## Development
+
+```bash
+python3 -m unittest test_gpedia.py
+```
+
+Unit tests do not touch the network. A live check is `gpedia stoicism --short`.
 
 ## License
 
-MIT
+MIT. Copyright (c) 2026 Karl Schudt. See [LICENSE](LICENSE).
